@@ -31,7 +31,7 @@ cam_lock = threading.Lock()
 cfg = D.load_config()
 hsv_p = cfg["hsv"]
 latest = {"frame": None, "jpeg": None, "ball": None, "fps": 0.0, "seq": 0}
-samples = []          # sample_range() results that make up the current auto range
+samples = []          # measure_ball() results that make up the current auto range
 last_click = None     # (x, y) of the last click, reused for the laser-on measurement
 laser_until = 0.0
 cam = None
@@ -94,7 +94,7 @@ button{font-size:15px;padding:8px 12px;margin:4px 4px 4px 0}
 </style></head><body>
 <h2>공 색 맞추기</h2>
 <p class="hint">왼쪽: 카메라 화면(초록 원 = 찾은 공) · 오른쪽: 공 색으로 인식된 부분(흰색).<br>
-1) 왼쪽 화면에서 <b>공을 클릭</b> → 색 자동 측정 &nbsp; 2) (선택) <b>레이저 켜고 측정</b> &nbsp; 3) 슬라이더로 다듬기 &nbsp; 4) <b>저장</b></p>
+1) 왼쪽 화면에서 <b>공을 클릭</b> → 색 자동 측정 (공을 옮겨 가며 여러 번 클릭하면 합쳐져요) &nbsp; 2) (선택) <b>레이저 켜고 측정</b> &nbsp; 3) 슬라이더로 다듬기 &nbsp; 4) <b>저장</b></p>
 <img id="v" src="/stream">
 <div id="st">...</div>
 <div>
@@ -105,16 +105,23 @@ button{font-size:15px;padding:8px 12px;margin:4px 4px 4px 0}
 <button onclick="post('/api/save')" style="font-weight:bold">저장</button>
 </div>
 <div id="sl"></div>
+<h3>카메라 (빠른 공이 번지면 노출을 줄이고 게인을 올리기)</h3>
+<div class="row"><label>노출 시간 (µs)</label><input type="range" id="exp" min="500" max="20000" step="100"
+ oninput="document.getElementById('exp_v').textContent=this.value;sendCam()"><span id="exp_v"></span></div>
+<div class="row"><label>게인 (밝기 증폭)</label><input type="range" id="gain" min="1" max="16" step="0.1"
+ oninput="document.getElementById('gain_v').textContent=this.value;sendCam()"><span id="gain_v"></span></div>
 <script>
 const KEYS=[["h_lo","색상 시작 (H)",0,179,1],["h_hi","색상 끝 (H)",0,179,1],
 ["s_lo","선명도 최소 (S)",0,255,1],["s_hi","선명도 최대 (S)",0,255,1],
 ["v_lo","밝기 최소 (V)",0,255,1],["v_hi","밝기 최대 (V)",0,255,1],
 ["min_area","최소 크기 (px)",5,2000,5],["min_fill","최소 동그란 정도",0,1,0.05]];
 let P={};
-function render(){const d=document.getElementById('sl');d.innerHTML='';
+function wrapWarn(){const w=document.getElementById('ww');if(w)w.textContent=P.h_lo>P.h_hi?
+ '⚠ 색상 시작 > 색상 끝: 빨강을 넘어 감싸는 범위예요(분홍·보라까지 포함될 수 있음)':''}
+function render(){const d=document.getElementById('sl');d.innerHTML='<div id="ww" style="color:#c00"></div>';
  for(const [k,n,a,b,s] of KEYS){d.insertAdjacentHTML('beforeend',
  `<div class="row"><label>${n}</label><input type="range" id="${k}" min="${a}" max="${b}" step="${s}" value="${P[k]}"
- oninput="P['${k}']=+this.value;document.getElementById('${k}_v').textContent=this.value;send()"><span id="${k}_v">${P[k]}</span></div>`)}}
+ oninput="P['${k}']=+this.value;document.getElementById('${k}_v').textContent=this.value;wrapWarn();send()"><span id="${k}_v">${P[k]}</span></div>`)}wrapWarn()}
 let tm=null;function send(){clearTimeout(tm);tm=setTimeout(()=>fetch('/api/config',{method:'POST',body:JSON.stringify(P)}),80)}
 async function post(u,q=''){const r=await fetch(u+q,{method:'POST'});const j=await r.json();if(j.hsv){P=j.hsv;render()}if(j.msg)msg=j.msg}
 let msg='';
@@ -126,7 +133,12 @@ async function poll(){try{const j=await (await fetch('/api/status')).json();
  const b=j.ball?`공 x=${j.ball.x.toFixed(0)} y=${j.ball.y.toFixed(0)} 반지름=${j.ball.r.toFixed(0)} 동그란정도=${j.ball.fill.toFixed(2)}`:'공 못 찾음';
  document.getElementById('st').textContent=`${j.fps.toFixed(1)} fps | ${b} | 레이저 ${j.laser?'켜짐':'꺼짐'} | 측정 ${j.samples}개 ${msg?'| '+msg:''}`}catch(e){}
  setTimeout(poll,300)}
-fetch('/api/config').then(r=>r.json()).then(j=>{P=j;render()});poll();
+let tc=null;function sendCam(){clearTimeout(tc);tc=setTimeout(()=>fetch('/api/camera',{method:'POST',
+ body:JSON.stringify({ExposureTime:+document.getElementById('exp').value,AnalogueGain:+document.getElementById('gain').value})}),150)}
+function loadCam(){fetch('/api/camera').then(r=>r.json()).then(c=>{if(!c)return;
+ for(const [id,k] of [['exp','ExposureTime'],['gain','AnalogueGain']]){const v=Math.round(c[k]*10)/10;
+ document.getElementById(id).value=v;document.getElementById(id+'_v').textContent=v}})}
+fetch('/api/config').then(r=>r.json()).then(j=>{P=j;render()});loadCam();poll();
 </script></body></html>"""
 
 
@@ -168,12 +180,24 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/config":
             with state_lock:
                 self._json(hsv_p)
+        elif path == "/api/camera":
+            self._json(cam.locked)
         elif path == "/api/status":
             with state_lock:
                 self._json({"fps": latest["fps"], "ball": latest["ball"],
                             "laser": bool(laser_until), "samples": len(samples)})
         else:
             self.send_error(404)
+
+    def _apply_samples(self, head):
+        with state_lock:
+            hsv_p.update(D.thresholds_from(samples, hsv_p))
+            s_ball = min(m["s_ball"] for m in samples)
+            s_bg = max(m["s_bg"] for m in samples)
+            gap = s_ball - s_bg
+            note = (f"공 선명도 ≥{s_ball}, 배경(같은 색상) ≤{s_bg} → 기준 {hsv_p['s_lo']} (여유 {gap})"
+                    if gap > 0 else f"주의: 배경 선명도({s_bg})가 공({s_ball})과 겹쳐요")
+            self._json({"hsv": hsv_p, "msg": f"{head}: {note}"})
 
     def do_POST(self):
         global last_click, laser_until
@@ -187,16 +211,26 @@ class Handler(BaseHTTPRequestHandler):
                     if k in new:
                         hsv_p[k] = float(new[k]) if k == "min_fill" else int(new[k])
             self._json({"ok": True})
+        elif u.path == "/api/camera":
+            n = int(self.headers.get("Content-Length", 0))
+            new = json.loads(self.rfile.read(n) or b"{}")
+            vals = dict(cam.locked)
+            vals["ExposureTime"] = max(100, min(30000, int(new.get("ExposureTime", vals["ExposureTime"]))))
+            vals["AnalogueGain"] = max(1.0, min(16.0, float(new.get("AnalogueGain", vals["AnalogueGain"]))))
+            with cam_lock:
+                cam.lock(vals)
+            self._json({"ok": True})
         elif u.path == "/api/click":
             x, y = int(q["x"]), int(q["y"])
             with state_lock:
                 frame = latest["frame"]
+            m = D.measure_ball(frame, x, y)
+            if m is None:
+                self._json({"msg": "거기는 공 색이 아니에요. 공 위를 클릭하세요"})
+                return
             last_click = (x, y)
-            samples.clear()
-            samples.append(D.sample_range(frame, x, y))
-            with state_lock:
-                hsv_p.update(D.range_to_hsv(samples, hsv_p))
-                self._json({"hsv": hsv_p, "msg": "색 측정 완료"})
+            samples.append(m)
+            self._apply_samples(f"측정 {len(samples)}개 반영")
         elif u.path == "/api/laser_measure":
             if not last_click:
                 self._json({"msg": "먼저 공을 클릭하세요"})
@@ -210,10 +244,12 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 if not laser_until:
                     laser.off()
-            samples.append(D.sample_range(frame, *last_click))
-            with state_lock:
-                hsv_p.update(D.range_to_hsv(samples, hsv_p))
-                self._json({"hsv": hsv_p, "msg": "레이저 켠 색도 포함"})
+            m = D.measure_ball(frame, *last_click)
+            if m is None:
+                self._json({"msg": "레이저 켠 상태에서 공을 못 찾았어요"})
+                return
+            samples.append(m)
+            self._apply_samples("레이저 켠 색도 포함")
         elif u.path == "/api/reset_samples":
             samples.clear()
             last_click = None
