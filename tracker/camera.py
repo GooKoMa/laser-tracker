@@ -8,16 +8,22 @@ import time
 from picamera2 import Picamera2
 
 SIZE = (320, 240)
+# IMX219 sensor mode: 1640x1232 = whole sensor, 2x2 binned (81 fps max).
+# The default for small outputs is 640x480, which is only a centre crop
+# (1280x960 of 3280x2464) -> 2.56x narrower view. Full view keeps the ball in
+# the picture longer and makes searching need fewer looks.
+SENSOR_FULL = (1640, 1232)
 
 
 class Camera:
-    def __init__(self, size=SIZE, fps=30):
+    def __init__(self, size=SIZE, fps=30, full_fov=True):
         self.size = size
         self.cam = Picamera2()
         cfg = self.cam.create_video_configuration(
             main={"size": size, "format": "RGB888"},  # RGB888 = BGR byte order for OpenCV
             controls={"FrameRate": fps},
             buffer_count=4,
+            sensor={"output_size": SENSOR_FULL, "bit_depth": 10} if full_fov else None,
         )
         self.cam.configure(cfg)
         self.cam.start()

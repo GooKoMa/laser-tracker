@@ -6,7 +6,7 @@ def run(name, ball, hidden, T=30.0, verbose=False):
     log=[]; prev=None; views=0; first_hide=None; found=None; laser_on_search=0
     while t<T:
         bx,by=ball(t); cp,ct=hist[-3]; a=dt/(0.07+dt); pan+=a*(cp-pan); tilt+=a*(ct-tilt)
-        px=160+(bx-pan)*1.15+random.gauss(0,1); py=120-(by-tilt)*0.95+random.gauss(0,1)
+        px=160+(bx-pan)*trk.c['kx']+random.gauss(0,1); py=120-(by-tilt)*trk.c['ky']+random.gauss(0,1)
         vis=0<=px<320 and 0<=py<240 and not hidden(t)
         p,ti,las=trk.step([{"x":px,"y":py,"r":15,"area":700,"fill":0.8}] if vis else [],dt); hist.append((p,ti))
         if trk.state=="SEARCH" and las: laser_on_search+=1

@@ -1,25 +1,76 @@
-import time, cv2, numpy as np
-from smbus2 import SMBus
-from picamera2 import Picamera2
-A=0x40
-def setp(b,ch,us):
-    r=0x06+4*ch
-    if us is None: b.write_i2c_block_data(A,r,[0,0,0,0x10]); return
-    us=max(1000,min(2000,us)); t=int(round(us*4096/20000)); b.write_i2c_block_data(A,r,[0,0,t&0xFF,t>>8])
-cam=Picamera2(); cam.configure(cam.create_video_configuration(main={"size":(320,240),"format":"RGB888"})); cam.start(); time.sleep(1.5)
-def grab(name):
-    time.sleep(0.6); [cam.capture_array() for _ in range(3)]; f=cam.capture_array(); cv2.imwrite(f"/tmp/{name}.jpg",f)
-    return np.float32(cv2.cvtColor(f,cv2.COLOR_BGR2GRAY))
-with SMBus(1) as b:
-    if b.read_byte_data(A,0xFE)!=121:
-        b.write_byte_data(A,0x00,0x10); b.write_byte_data(A,0xFE,121)
-    b.write_byte_data(A,0x00,0x20); time.sleep(0.01)
-    setp(b,0,1500); setp(b,1,1500); g0=grab("dm_center")
-    setp(b,0,1610); g1=grab("dm_pan_plus"); setp(b,0,1500); time.sleep(0.5)
-    setp(b,1,1610); g2=grab("dm_tilt_plus"); setp(b,1,1500); time.sleep(0.5)
-    setp(b,0,None); setp(b,1,None)
-cam.stop()
-win=cv2.createHanningWindow((320,240),cv2.CV_32F)
-for n,g in (("pan +10deg",g1),("tilt +10deg",g2)):
-    (dx,dy),resp=cv2.phaseCorrelate(g0,g,win)
-    print(f"{n}: image shift dx={dx:+.1f}px dy={dy:+.1f}px (confidence {resp:.2f})")
+"""Measure how the picture moves when each servo moves (px per µs).
+
+Run on the Pi with nothing else using the camera:
+    cd ~/laser-tracker && python3 tools/dirmap.py [--crop]
+
+Centres both servos, takes a picture, moves pan by +STEP µs, then tilt by
++STEP µs, and compares pictures with phase correlation. Prints kx, ky for
+tracker/control.py DEFAULTS. The servos are released at the end.
+Pictures are saved as /tmp/dm_*.jpg.
+"""
+import argparse
+import os
+import sys
+import time
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from tracker import detect as D  # noqa: E402
+from tracker.camera import Camera  # noqa: E402
+from tracker.servo import PCA9685  # noqa: E402
+
+STEP = 110
+CENTER = 1500
+
+
+def grab(cam, name):
+    time.sleep(0.6)
+    for _ in range(3):
+        cam.read()
+    f = cam.read()
+    cv2.imwrite(f"/tmp/dm_{name}.jpg", f)
+    return np.float32(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--crop", action="store_true", help="old centre-crop camera mode")
+    args = ap.parse_args()
+
+    cam = Camera(full_fov=not args.crop)
+    cfg = D.load_config()
+    if cfg["camera"]:
+        cam.lock(cfg["camera"])
+    servo = PCA9685()
+    try:
+        servo.set_us(0, CENTER)
+        servo.set_us(1, CENTER)
+        g0 = grab(cam, "center")
+        servo.set_us(0, CENTER + STEP)
+        g1 = grab(cam, "pan_plus")
+        servo.set_us(0, CENTER)
+        time.sleep(0.5)
+        servo.set_us(1, CENTER + STEP)
+        g2 = grab(cam, "tilt_plus")
+        servo.set_us(1, CENTER)
+        time.sleep(0.5)
+    finally:
+        servo.release(0)
+        servo.release(1)
+        servo.close()
+        cam.close()
+
+    h, w = g0.shape
+    win = cv2.createHanningWindow((w, h), cv2.CV_32F)
+    (px, py), rp = cv2.phaseCorrelate(g0, g1, win)
+    (tx, ty), rt = cv2.phaseCorrelate(g0, g2, win)
+    print(f"pan  +{STEP}us: picture moved dx={px:+.1f}px dy={py:+.1f}px (confidence {rp:.2f})")
+    print(f"tilt +{STEP}us: picture moved dx={tx:+.1f}px dy={ty:+.1f}px (confidence {rt:.2f})")
+    # camera turns right when pan grows -> content moves left (dx < 0); kx is the size
+    print(f"kx = {abs(px) / STEP:.3f} px/us   ky = {abs(ty) / STEP:.3f} px/us")
+
+
+if __name__ == "__main__":
+    main()

@@ -8,7 +8,8 @@ while the servos sit at (pan, tilt) is at "world" direction
     wx = pan  + (bx - CX) / KX        (ball right of centre -> larger pan)
     wy = tilt - (by - CY) / KY        (ball above centre   -> larger tilt)
 
-KX, KY were measured with tools/dirmap.py (pan +110µs moved the picture 126px).
+KX, KY were measured with tools/dirmap.py (full sensor view: pan +110µs moved
+the picture 45px; the old centre-crop view moved 121px).
 Working in these units means the Kalman filter sees the ball's own motion, not
 the camera's.
 
@@ -33,8 +34,9 @@ from .kalman import Kalman1D
 from .search import Searcher
 
 DEFAULTS = {
-    "cx": 160.0, "cy": 120.0,
-    "kx": 1.15, "ky": 0.95,          # px per µs (measured)
+    "cx": 160.0, "cy": 120.0,          # picture centre (camera axis)
+    "aim_x": None, "aim_y": None,      # pixel to put the ball on (laser dot); None = centre
+    "kx": 0.411, "ky": 0.389,        # px per µs (tools/dirmap.py, full-sensor camera view)
     "pan_center": 1500, "tilt_center": 1500,
     "pan_min": 1000, "pan_max": 2000,
     "tilt_min": 1100, "tilt_max": 1650,  # tilt up = larger; cap keeps the laser low
@@ -42,6 +44,16 @@ DEFAULTS = {
     "ff": 1.0,                       # feed-forward of the ball's Kalman speed
     "max_rate": 2500.0,              # µs/s servo slew limit
     "deadband": 2.0,                 # µs; ignore smaller errors (stops jitter)
+    # Hold: a servo ignores pulse changes smaller than its dead zone (and the PCA9685
+    # only has 4.9 µs steps). Tiny corrections then make the model think the camera
+    # moved when it did not -> fake ball speed -> hunting. So when the ball sits near
+    # the picture centre and is not moving, stop changing the command at all.
+    # Decided from the real pixel offset, not the model. Enter/leave limits differ
+    # so it does not flicker. Offsets in µs (1 px ≈ 2.5 µs).
+    "hold_in_err": 5.0, "hold_in_vel": 40.0,     # enter: offset < 5 µs and speed < 40 µs/s
+    "hold_out_err": 10.0, "hold_out_vel": 100.0,  # leave: offset > 10 µs or speed > 100 µs/s
+    "hold_settle": 3.0,              # enter only when the servo has finished moving (model, µs)
+    "hold_fix_s": 0.5,               # held but still off by > hold_in_err this long -> correct once more
     "lead_s": 0.06,                  # aim this far ahead (camera + servo delay)
     "coast_s": 0.4,                  # how long to trust the prediction alone
     "acquire_frames": 2,             # consecutive sightings before locking on
@@ -91,13 +103,18 @@ class Tracker:
                               maxlen=int(c["cam_delay_frames"]) + 1)
         self.kf = [Kalman1D(c["accel_std"], c["meas_std"]) for _ in range(2)]
         self.pid = [PID(c["kp"], c["ki"], c["kd"], c["i_limit"]) for _ in range(2)]
-        self.searcher = Searcher((c["pan_min"], c["pan_max"], c["tilt_min"], c["tilt_max"]), cfg)
+        # search grid = 80% of what one frame covers, so neighbouring looks overlap
+        scfg = {"view_pan": 0.8 * 2 * c["cx"] / c["kx"], "view_tilt": 0.8 * 2 * c["cy"] / c["ky"]}
+        scfg.update(cfg or {})
+        self.searcher = Searcher((c["pan_min"], c["pan_max"], c["tilt_min"], c["tilt_max"]), scfg)
         self.searcher.start(None, (self.pan, self.tilt))
         self.state = "SEARCH"
         self.missed_s = 0.0
         self.acq = []  # recent sightings while SEARCH
         self.suspect = 0.0  # how long the tracked target has looked un-ball-like
         self.maneuver = False  # this frame's ball was found far from the prediction
+        self.hold = [False, False]  # per axis: aim is good, command frozen
+        self.hold_off_s = [0.0, 0.0]  # how long a held axis has been a bit off centre
         self.last = None  # last chosen blob (pixels), for drawing
 
     # --- coordinate helpers -------------------------------------------------
@@ -170,7 +187,7 @@ class Tracker:
         if not c["drive"]:
             pass
         elif self.state in ("TRACK", "COAST"):
-            self._drive(dt)
+            self._drive(dt, chosen)
         else:
             self.pan, self.tilt = self.searcher.step(self.pan, self.tilt, dt)
         self.cmd_hist.append((self.pan, self.tilt))
@@ -214,12 +231,47 @@ class Tracker:
                     return b
         return best
 
-    def _drive(self, dt):
+    def aim_offset(self):
+        """How far (µs) the servo must stay away from the ball so that the ball
+        sits on the aim pixel instead of the picture centre."""
         c = self.c
+        ax = c["cx"] if c["aim_x"] is None else c["aim_x"]
+        ay = c["cy"] if c["aim_y"] is None else c["aim_y"]
+        return (ax - c["cx"]) / c["kx"], -(ay - c["cy"]) / c["ky"], ax, ay
+
+    def _update_hold(self, chosen, dt):
+        c = self.c
+        if chosen is None or self.state != "TRACK" or self.maneuver:
+            self.hold = [False, False]
+            return
+        # real offset of the ball from the picture centre, in µs
+        _, _, ax, ay = self.aim_offset()
+        off = ((chosen["x"] - ax) / c["kx"], (ay - chosen["y"]) / c["ky"])
+        cmd = (self.pan, self.tilt)
+        for i in range(2):
+            v = abs(self.kf[i].vel)
+            if self.hold[i]:
+                self.hold_off_s[i] = self.hold_off_s[i] + dt if abs(off[i]) > c["hold_in_err"] else 0.0
+                if (abs(off[i]) > c["hold_out_err"] or v > c["hold_out_vel"]
+                        or self.hold_off_s[i] > c["hold_fix_s"]):
+                    self.hold[i] = False
+            elif (abs(off[i]) < c["hold_in_err"] and v < c["hold_in_vel"]
+                  and abs(cmd[i] - self.seen[i]) < c["hold_settle"]):
+                self.hold[i] = True
+                self.hold_off_s[i] = 0.0
+
+    def _drive(self, dt, chosen=None):
+        c = self.c
+        self._update_hold(chosen, dt)
+        shift = self.aim_offset()[:2]
         out = []
         for axis, (kf, pid) in enumerate(zip(self.kf, self.pid)):
-            target = kf.ahead(c["lead_s"])
             cur = self.pan if axis == 0 else self.tilt
+            if self.hold[axis]:
+                pid.prev = None  # no derivative kick when we start moving again
+                out.append(cur)
+                continue
+            target = kf.ahead(c["lead_s"]) - shift[axis]
             e = target - cur
             if abs(e) < c["deadband"]:
                 e = 0.0

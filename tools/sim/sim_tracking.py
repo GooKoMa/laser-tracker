@@ -11,7 +11,7 @@ def run(name, path, T=4.0, occl=None, delay_frames=2, tau=0.07):
         bx, by = path(t)                 # ball world direction (µs units)
         cp, ct = cmd_hist[-1-delay_frames]
         a = dt/(tau+dt); pan += a*(cp-pan); tilt += a*(ct-tilt)
-        px = 160 + (bx-pan)*1.15 + random.gauss(0,1); py = 120 - (by-tilt)*0.95 + random.gauss(0,1)
+        px = 160 + (bx-pan)*trk.c['kx'] + random.gauss(0,1); py = 120 - (by-tilt)*trk.c['ky'] + random.gauss(0,1)
         visible = 0<=px<320 and 0<=py<240 and not (occl and occl[0]<=t<occl[1])
         blobs = [{"x":px,"y":py,"r":15,"area":700,"fill":0.8}] if visible else []
         # need trk to know actual-ish angles: it uses its own command; fine

@@ -12,16 +12,17 @@ Which view next? A small belief map (simplified Bayesian search):
 - looking at a view and not finding the ball cuts its score (miss_factor),
 - scores drift back towards the base value over time (regrow_s): the ball may
   have rolled into a view we already checked,
-- next view = best score minus a small cost per µs of travel.
+- next view = best score minus a small cost per grid step of travel.
 This gives "predicted spot -> its neighbours -> everything else" without a
 hand-written sequence, and never sits on one spot forever.
 """
 import math
 
-# One 320x240 frame covers about 278 x 253 µs of servo travel (1.15 / 0.95 px per µs).
+# Grid spacing defaults; control.Tracker overrides them from kx/ky
+# (full-sensor view: one 320x240 frame covers about 780 x 615 µs -> 3x3 views).
 DEFAULTS = {
-    "view_pan": 220.0,      # grid spacing in µs (smaller than a frame -> overlap)
-    "view_tilt": 200.0,
+    "view_pan": 620.0,      # grid spacing in µs (smaller than a frame -> overlap)
+    "view_tilt": 490.0,
     "settle_s": 0.15,       # wait after arriving before trusting the picture
     "look_s": 0.25,         # how long to look at each view
     "seed_lead_s": 0.3,     # extra travel added to the prediction (ball keeps rolling)
@@ -29,7 +30,7 @@ DEFAULTS = {
     "base": 0.2,            # score of a view we know nothing about
     "miss_factor": 0.1,     # score multiplier after looking and not finding
     "regrow_s": 6.0,        # time for a checked view to drift back towards base
-    "travel_cost": 0.0004,  # score per µs of travel (500 µs ~ 0.2)
+    "travel_cost": 0.05,    # score per grid step of travel (independent of grid size)
     "search_rate": 2000.0,  # µs/s while moving between views
 }
 
@@ -84,8 +85,9 @@ class Searcher:
 
     def _pick(self, here):
         c = self.c
+        step = (c["view_pan"] + c["view_tilt"]) / 2
         best = max(range(len(self.views)),
-                   key=lambda i: self.score[i] - c["travel_cost"] * math.dist(self.views[i], here))
+                   key=lambda i: self.score[i] - c["travel_cost"] * math.dist(self.views[i], here) / step)
         self._go(self.views[best], best)
 
     @property

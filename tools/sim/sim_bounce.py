@@ -15,7 +15,7 @@ def run(name, path, T=4.0):
     errs = []; states = {}; trans = []; prev = None
     while t < T:
         bx, by = path(t); cp, ct = hist[-3]; a = dt / (0.07 + dt); pan += a * (cp - pan); tilt += a * (ct - tilt)
-        px = 160 + (bx - pan) * 1.15 + random.gauss(0, 1); py = 120 - (by - tilt) * 0.95 + random.gauss(0, 1)
+        px = 160 + (bx - pan) * trk.c['kx'] + random.gauss(0, 1); py = 120 - (by - tilt) * trk.c['ky'] + random.gauss(0, 1)
         vis = 0 <= px < 320 and 0 <= py < 240
         p, ti, _ = trk.step([{"x": px, "y": py, "r": 30, "area": 2700, "fill": 0.95, "contrast": 1.0}] if vis else [], dt)
         hist.append((p, ti)); states[trk.state] = states.get(trk.state, 0) + 1
