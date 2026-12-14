@@ -1,0 +1,20 @@
+{
+  "hsv": {
+    "h_lo": 10,
+    "h_hi": 22,
+    "s_lo": 214,
+    "s_hi": 255,
+    "v_lo": 195,
+    "v_hi": 255,
+    "min_area": 60,
+    "min_fill": 0.55
+  },
+  "camera": {
+    "ExposureTime": 11066,
+    "AnalogueGain": 2.0,
+    "ColourGains": [
+      1.5012496709823608,
+      1.6035184860229492
+    ]
+  }
+}
