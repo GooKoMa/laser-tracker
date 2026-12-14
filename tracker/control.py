@@ -20,15 +20,17 @@ look like it is moving, and the loop runs away.
 
 States
 ------
-LOST  : no ball. Laser off, servos hold (wide scan comes in step 6).
+SEARCH: no ball. Laser off. search.Searcher looks at the predicted spot first,
+        then sweeps the whole servo range view by view (see search.py).
 TRACK : ball detected this frame. Laser on.
 COAST : ball hidden for a moment. Keep following the Kalman prediction,
-        laser on, for at most coast_s, then LOST.
+        laser on, for at most coast_s, then SEARCH.
 """
 import math
 from collections import deque
 
 from .kalman import Kalman1D
+from .search import Searcher
 
 DEFAULTS = {
     "cx": 160.0, "cy": 120.0,
@@ -45,10 +47,17 @@ DEFAULTS = {
     "acquire_frames": 2,             # consecutive sightings before locking on
     "track_min_fill": 0.35,          # looser roundness near the prediction (motion blur)
     "acquire_min_fill": 0.55,        # roundness needed to start tracking (= HSV min_fill)
+    "acquire_min_contrast": 0.6,     # ring around it must be mostly a different colour
+    "track_ok_fill": 0.5,            # while tracking: below this roundness ...
+    "track_ok_contrast": 0.4,        # ... or this contrast the target is "suspicious"
+    "suspect_s": 1.0,                # suspicious this long -> drop it and search
+    "maneuver_pos_std": 60.0,        # bounce: how much to loosen the position estimate (µs)
+    "maneuver_vel_std": 800.0,       # bounce: how much to loosen the speed estimate (µs/s)
     "accel_std": 1500.0, "meas_std": 3.0,  # accel: ball may turn sharply (sim-tuned)
     "i_limit": 40.0,                 # anti-windup (µs·s)
     "servo_tau": 0.05,               # s; servo first-order response time
     "cam_delay_frames": 1,           # frames between a command and the frame that shows it
+    "drive": True,                   # False = watch only (--no-servo): aim stays put
 }
 
 
@@ -82,9 +91,13 @@ class Tracker:
                               maxlen=int(c["cam_delay_frames"]) + 1)
         self.kf = [Kalman1D(c["accel_std"], c["meas_std"]) for _ in range(2)]
         self.pid = [PID(c["kp"], c["ki"], c["kd"], c["i_limit"]) for _ in range(2)]
-        self.state = "LOST"
+        self.searcher = Searcher((c["pan_min"], c["pan_max"], c["tilt_min"], c["tilt_max"]), cfg)
+        self.searcher.start(None, (self.pan, self.tilt))
+        self.state = "SEARCH"
         self.missed_s = 0.0
-        self.acq = []  # recent sightings while LOST
+        self.acq = []  # recent sightings while SEARCH
+        self.suspect = 0.0  # how long the tracked target has looked un-ball-like
+        self.maneuver = False  # this frame's ball was found far from the prediction
         self.last = None  # last chosen blob (pixels), for drawing
 
     # --- coordinate helpers -------------------------------------------------
@@ -114,36 +127,61 @@ class Tracker:
         for kf in self.kf:
             kf.predict(dt)
 
+        self.maneuver = False
         chosen = self._choose(blobs)
         self.last = chosen
         if chosen is not None:
             wx, wy = self.to_world(chosen["x"], chosen["y"])
-            if self.state == "LOST":
+            if self.state == "SEARCH":
+                self.suspect = 0.0
                 for kf, z in zip(self.kf, (wx, wy)):
                     kf.reset(z)
                 for p in self.pid:
                     p.reset()
             else:
+                if self.maneuver:   # bounced / turned sharply: let the filter re-learn the speed
+                    for kf in self.kf:
+                        kf.inflate(c["maneuver_pos_std"], c["maneuver_vel_std"])
+                    for pid in self.pid:
+                        pid.i = 0.0
                 self.kf[0].update(wx)
                 self.kf[1].update(wy)
             self.state = "TRACK"
             self.missed_s = 0.0
+            con = chosen.get("contrast")
+            odd = chosen["fill"] < c["track_ok_fill"] or (con is not None and con < c["track_ok_contrast"])
+            self.suspect = self.suspect + dt if odd else max(0.0, self.suspect - dt)
+            if self.suspect > c["suspect_s"]:
+                # been following something that does not look like a ball -> let go
+                self.suspect = 0.0
+                self.state = "SEARCH"
+                self.acq.clear()
+                self.searcher.start(None, (self.pan, self.tilt))
         elif self.state in ("TRACK", "COAST"):
             self.missed_s += dt
-            self.state = "COAST" if self.missed_s <= c["coast_s"] else "LOST"
-            if self.state == "LOST":
+            self.state = "COAST" if self.missed_s <= c["coast_s"] else "SEARCH"
+            if self.state == "SEARCH":
                 self.acq.clear()
+                lead = self.searcher.c["seed_lead_s"]
+                self.searcher.start((self.kf[0].ahead(lead), self.kf[1].ahead(lead)), (self.pan, self.tilt))
+        else:
+            self.missed_s += dt
 
-        if self.state in ("TRACK", "COAST"):
+        if not c["drive"]:
+            pass
+        elif self.state in ("TRACK", "COAST"):
             self._drive(dt)
+        else:
+            self.pan, self.tilt = self.searcher.step(self.pan, self.tilt, dt)
         self.cmd_hist.append((self.pan, self.tilt))
         return self.pan, self.tilt, self.state in ("TRACK", "COAST")
 
     def _choose(self, blobs):
         c = self.c
-        if self.state == "LOST":
+        if self.state == "SEARCH":
             # need the same ball in a few consecutive frames before locking on
-            strict = [b for b in blobs if b["fill"] >= c["acquire_min_fill"]]
+            strict = [b for b in blobs if b["fill"] >= c["acquire_min_fill"]
+                      and (b.get("contrast", 1.0) is None or b.get("contrast", 1.0) >= c["acquire_min_contrast"])]
             if not strict:
                 self.acq.clear()
                 return None
@@ -166,6 +204,14 @@ class Tracker:
             d = math.dist(self.to_world(b["x"], b["y"]), (px, py))
             if d < best_d:
                 best, best_d = b, d
+        if best is None:
+            # nothing where the ball should be. A clearly ball-like object elsewhere in
+            # the picture means the ball changed direction (wall bounce): take it at once.
+            for b in blobs:
+                if b["fill"] >= c["acquire_min_fill"] and (b.get("contrast", 1.0) is None
+                                                          or b.get("contrast", 1.0) >= c["acquire_min_contrast"]):
+                    self.maneuver = True
+                    return b
         return best
 
     def _drive(self, dt):

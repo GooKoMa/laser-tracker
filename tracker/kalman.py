@@ -41,6 +41,13 @@ class Kalman1D:
         self.x = self.x + K * y
         self.P = self.P - np.outer(K, self.P[0, :])
 
+    def inflate(self, pos_std, vel_std):
+        """Sudden change (bounce): trust the old estimate less so the next
+        measurements quickly pull position and speed to the new motion."""
+        if self.x is None:
+            return
+        self.P = self.P + np.diag([pos_std ** 2, vel_std ** 2])
+
     def gate(self, n_std=4.0):
         """Radius (µs) inside which a new detection is believable."""
         return n_std * float(np.sqrt(self.P[0, 0] + self.R))

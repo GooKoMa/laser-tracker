@@ -49,12 +49,44 @@ def make_mask(hsv_img, p):
     return cv2.morphologyEx(mask, cv2.MORPH_OPEN, _KERNEL)
 
 
+def contrast(hsv, b, inner=1.3, outer=2.0):
+    """How much of the ring around a blob is a *different* colour from the blob.
+
+    The ring is 1.3..2.0 x the blob radius (so it scales with the ball). A real
+    ball is a separate object: its ring is the floor, ~1.0. A false blob is
+    usually a piece of a bigger orange thing (a tool handle, a patch of wood
+    that just passed the threshold): its ring is the same colour, ~0.0.
+    The comparison uses the blob's own colour, not a fixed floor colour, so it
+    works on any background. Returns None if too little of the ring is inside
+    the picture (ball at the edge) to judge.
+    """
+    h, w = hsv.shape[:2]
+    R = b["r"] * outer
+    x0, x1 = int(max(0, b["x"] - R)), int(min(w, b["x"] + R + 1))
+    y0, y1 = int(max(0, b["y"] - R)), int(min(h, b["y"] + R + 1))
+    st = max(1, int(b["r"] / 8))  # sample every st-th pixel: a few hundred are plenty
+    win = hsv[y0:y1:st, x0:x1:st].astype(np.int32)
+    yy, xx = np.mgrid[y0:y1:st, x0:x1:st]
+    d = np.hypot(xx - b["x"], yy - b["y"])
+    inside = d <= b["r"] * 0.7
+    ring = (d >= b["r"] * inner) & (d <= R)
+    full_ring = math.pi * (R * R - (b["r"] * inner) ** 2) / (st * st)
+    if inside.sum() < 5 or ring.sum() < 0.3 * full_ring:
+        return None
+    ball = np.median(win[inside], axis=0)
+    px = win[ring]
+    dh = np.abs((px[:, 0] - ball[0] + 90) % 180 - 90)
+    similar = (dh < 12) & (px[:, 1] > ball[1] * 0.6) & (px[:, 2] > ball[2] * 0.5)
+    return float(1.0 - similar.mean())
+
+
 def candidates(bgr, p, min_fill=None):
     """Return (blobs, mask): every blob big enough and round enough, best first.
 
-    Each blob = dict(x, y, r, area, fill). Only outer contours are used, so the
-    bright laser dot (a hole inside the ball) does not split or shrink the ball.
-    min_fill overrides p["min_fill"] (a fast ball smears into an oval).
+    Each blob = dict(x, y, r, area, fill, contrast). Only outer contours are
+    used, so the bright laser dot (a hole inside the ball) does not split or
+    shrink the ball. min_fill overrides p["min_fill"] (a fast ball smears into
+    an oval). contrast: see contrast() (None = at the picture edge).
     """
     min_fill = p["min_fill"] if min_fill is None else min_fill
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
@@ -69,7 +101,9 @@ def candidates(bgr, p, min_fill=None):
         fill = area / (math.pi * r * r + 1e-6)
         if fill < min_fill:
             continue
-        blobs.append({"x": float(x), "y": float(y), "r": float(r), "area": float(area), "fill": float(fill)})
+        b = {"x": float(x), "y": float(y), "r": float(r), "area": float(area), "fill": float(fill)}
+        b["contrast"] = contrast(hsv, b)
+        blobs.append(b)
     blobs.sort(key=lambda b: b["area"] * b["fill"], reverse=True)
     return blobs, mask
 
