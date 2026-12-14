@@ -145,6 +145,7 @@ def main():
     ap.add_argument("--no-servo", action="store_true")
     ap.add_argument("--port", type=int, default=8081, help="live view port (0 = off)")
     ap.add_argument("--log", help="write one CSV line per frame to this file (for tuning)")
+    ap.add_argument("--servo-hz", type=float, default=100, help="PCA9685 pulse rate (backlash values in control.py were measured at 100)")
     args = ap.parse_args()
 
     def _stop(*_):
@@ -166,7 +167,9 @@ def main():
     LEARN_HOLD_FRAMES, LEARN_LASER_S, LEARN_EVERY_S = 8, 0.3, 0.5
 
     laser.off()
-    servo = None if args.no_servo else PCA9685()
+    servo = None if args.no_servo else PCA9685(freq=args.servo_hz)
+    if servo:
+        print(f"servo {args.servo_hz:.0f}Hz, step {servo.step_us:.2f}us", flush=True)
     if servo:
         servo.set_us(PAN, trk.pan)
         servo.set_us(TILT, trk.tilt)
@@ -186,7 +189,7 @@ def main():
     logf = None
     if args.log:
         logf = open(args.log, "w")
-        logf.write("t,state,bx,by,seen_pan,seen_tilt,kf_pan,kf_tilt,vel_pan,vel_tilt,cmd_pan,cmd_tilt\n")
+        logf.write("t,state,bx,by,seen_pan,seen_tilt,kf_pan,kf_tilt,vel_pan,vel_tilt,cmd_pan,cmd_tilt,out_pan,out_tilt\n")
     laser_on = False
     laser_since = 0.0
     hold_frames = 0
@@ -216,6 +219,7 @@ def main():
             trk.c["aim_x"], trk.c["aim_y"] = aim_px
             blobs, _ = D.candidates(frame, hsv, min_fill=track_fill)
             pan, tilt, want_laser = trk.step(blobs, dt)
+            out = tuple(trk.servo_out())  # what goes to the servos (+ backlash compensation)
 
             # self-correction: ball still + laser on -> is the dot next to the ball?
             hold_frames = hold_frames + 1 if trk.state == "TRACK" and all(trk.hold) else 0
@@ -238,12 +242,12 @@ def main():
                     round(trk.seen[0], 2), round(trk.seen[1], 2),
                     "" if not kf[0].ready else round(kf[0].pos, 2), "" if not kf[1].ready else round(kf[1].pos, 2),
                     "" if not kf[0].ready else round(kf[0].vel, 1), "" if not kf[1].ready else round(kf[1].vel, 1),
-                    round(pan, 2), round(tilt, 2))) + "\n")
+                    round(pan, 2), round(tilt, 2), round(out[0], 2), round(out[1], 2))) + "\n")
 
-            if servo and (pan, tilt) != sent:
-                servo.set_us(PAN, pan)
-                servo.set_us(TILT, tilt)
-                sent = (pan, tilt)
+            if servo and out != sent:
+                servo.set_us(PAN, out[0])
+                servo.set_us(TILT, out[1])
+                sent = out
             want_laser = want_laser and not args.no_laser
             if want_laser != laser_on:
                 (laser.on if want_laser else laser.off)()

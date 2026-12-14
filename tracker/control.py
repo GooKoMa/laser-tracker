@@ -53,6 +53,7 @@ DEFAULTS = {
     "hold_in_err": 5.0, "hold_in_vel": 40.0,     # enter: offset < 5 µs and speed < 40 µs/s
     "hold_out_err": 10.0, "hold_out_vel": 100.0,  # leave: offset > 10 µs or speed > 100 µs/s
     "hold_settle": 3.0,              # enter only when the servo has finished moving (model, µs)
+    "hold_calm_s": 0.0,              # enter only after the enter conditions held this long
     "hold_fix_s": 0.5,               # held but still off by > hold_in_err this long -> correct once more
     "lead_s": 0.06,                  # aim this far ahead (camera + servo delay)
     "coast_s": 0.4,                  # how long to trust the prediction alone
@@ -70,6 +71,14 @@ DEFAULTS = {
     "servo_tau": 0.05,               # s; servo first-order response time
     "cam_delay_frames": 1,           # frames between a command and the frame that shows it
     "drive": True,                   # False = watch only (--no-servo): aim stays put
+    # Backlash compensation (tools/deadzone.py, 100 Hz): the real servo trails the
+    # command by this much in each direction, and stands still while a reversal
+    # crosses the gap. Send command + lag in the direction of travel so the servo
+    # is where we want at once. Tilt trails more going down (weight).
+    "comp": True,
+    "pan_lag_up": 5.0, "pan_lag_down": 5.0,
+    "tilt_lag_up": 5.0, "tilt_lag_down": 13.0,
+    "comp_switch": 1.5,              # µs the wanted position must come back before we call it a reversal
 }
 
 
@@ -115,7 +124,37 @@ class Tracker:
         self.maneuver = False  # this frame's ball was found far from the prediction
         self.hold = [False, False]  # per axis: aim is good, command frozen
         self.hold_off_s = [0.0, 0.0]  # how long a held axis has been a bit off centre
+        self.calm_s = [0.0, 0.0]  # how long the enter conditions have held
         self.last = None  # last chosen blob (pixels), for drawing
+        self.dir = [0, 0]         # per axis: +1 moving up, -1 moving down, 0 unknown
+        self.extreme = [self.pan, self.tilt]  # furthest wanted position in the current direction
+
+    # --- servo output with backlash compensation -----------------------------
+    def servo_out(self):
+        """Pulse to actually send for each axis. self.pan / self.tilt are where we
+        want the camera; this adds the lag of the current direction of travel."""
+        c = self.c
+        out = []
+        for i, (want, name) in enumerate(((self.pan, "pan"), (self.tilt, "tilt"))):
+            if not c["comp"]:
+                out.append(want)
+                continue
+            d, ext, sw = self.dir[i], self.extreme[i], c["comp_switch"]
+            if d > 0:
+                ext = max(ext, want)
+                if want < ext - sw:
+                    d, ext = -1, want
+            elif d < 0:
+                ext = min(ext, want)
+                if want > ext + sw:
+                    d, ext = 1, want
+            elif abs(want - ext) > sw:  # first clear move decides the direction
+                d, ext = (1 if want > ext else -1), want
+            self.dir[i], self.extreme[i] = d, ext
+            lag = c[f"{name}_lag_up"] if d > 0 else c[f"{name}_lag_down"] if d < 0 else 0.0
+            lo, hi = (c["pan_min"], c["pan_max"]) if i == 0 else (c["tilt_min"], c["tilt_max"])
+            out.append(max(lo, min(hi, want + d * lag)))
+        return out
 
     # --- coordinate helpers -------------------------------------------------
     def to_world(self, bx, by):
@@ -243,6 +282,7 @@ class Tracker:
         c = self.c
         if chosen is None or self.state != "TRACK" or self.maneuver:
             self.hold = [False, False]
+            self.calm_s = [0.0, 0.0]
             return
         # real offset of the ball from the picture centre, in µs
         _, _, ax, ay = self.aim_offset()
@@ -257,8 +297,14 @@ class Tracker:
                     self.hold[i] = False
             elif (abs(off[i]) < c["hold_in_err"] and v < c["hold_in_vel"]
                   and abs(cmd[i] - self.seen[i]) < c["hold_settle"]):
-                self.hold[i] = True
-                self.hold_off_s[i] = 0.0
+                self.calm_s[i] += dt
+                if self.calm_s[i] >= c["hold_calm_s"]:
+                    self.hold[i] = True
+                    self.hold_off_s[i] = 0.0
+            else:
+                self.calm_s[i] = 0.0
+            if self.hold[i]:
+                self.calm_s[i] = 0.0
 
     def _drive(self, dt, chosen=None):
         c = self.c
