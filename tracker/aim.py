@@ -102,14 +102,25 @@ class Aimer:
     def load(cls, path=PATH):
         if not os.path.exists(path):
             return cls()
-        with open(path) as f:
-            d = json.load(f)
+        try:
+            with open(path) as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            # e.g. emptied by a power cut while saving: aim at the picture centre
+            print(f"{path} 를 읽을 수 없음 → 조준점 보정 없이 시작")
+            return cls()
         return cls(d.get("base"), d.get("manual", (0.0, 0.0)), d.get("learned"))
 
     def save(self, path=PATH):
-        with open(path, "w") as f:
+        # write a temp file, flush it to the SD card, then swap it in: a power cut
+        # at any moment leaves either the old or the new file, never an empty one
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
             json.dump({"base": self.base, "manual": self.manual, "learned": self.learned,
                        "pan_nodes": PAN_NODES, "tilt_nodes": TILT_NODES}, f, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
         self.changed = False
 
     @property

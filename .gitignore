@@ -9,3 +9,4 @@ venv/
 !docs/**/*.jpg
 !docs/**/*.png
 .DS_Store
+config/*.tmp
