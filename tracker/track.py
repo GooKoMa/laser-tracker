@@ -25,6 +25,8 @@ import cv2
 from . import aim as A
 from . import detect as D
 from . import laser
+from .probe import Prober
+from . import inject as INJ
 from .camera import Camera
 from .control import Tracker
 from .servo import PCA9685
@@ -146,6 +148,13 @@ def main():
     ap.add_argument("--port", type=int, default=8081, help="live view port (0 = off)")
     ap.add_argument("--log", help="write one CSV line per frame to this file (for tuning)")
     ap.add_argument("--servo-hz", type=float, default=100, help="PCA9685 pulse rate (backlash values in control.py were measured at 100)")
+    ap.add_argument("--probe", type=float, default=0,
+                    help="every N s while the ball is still: blink the laser off to measure where the dot lands (0 = off)")
+    ap.add_argument("--probe-log", help="CSV file for the probe results")
+    ap.add_argument("--aim-learn", action="store_true", help="correct the aim point from the probe results")
+    ap.add_argument("--inject", choices=sorted(INJ.PATTERNS),
+                    help="test: add a known virtual motion to a still ball (use --no-laser); stops when done")
+    ap.add_argument("--params", help='JSON of tracker settings to override, e.g. \'{"kf_model": "ca"}\'')
     args = ap.parse_args()
 
     def _stop(*_):
@@ -158,13 +167,23 @@ def main():
     if os.path.exists(TRACK_CFG):
         with open(TRACK_CFG) as f:
             tcfg.update(json.load(f))
+    if args.params:
+        tcfg.update(json.loads(args.params))
+        print("params:", args.params, flush=True)
     trk = Tracker(tcfg)
     track_fill = trk.c["track_min_fill"]
     aimer = A.Aimer.load()
     if not aimer.calibrated:
         print("레이저 조준점 보정 없음 → 화면 중앙을 조준. tools/laser_calib.py 를 먼저 실행하세요.")
-    # learn the aim only when things are calm: ball still and the laser on for a while
-    LEARN_HOLD_FRAMES, LEARN_LASER_S, LEARN_EVERY_S = 8, 0.3, 0.5
+    # measure the aim only when things are calm: ball still and the laser on for a while
+    CALM_HOLD_FRAMES, LASER_ON_S = 8, 0.3
+    prober = Prober(every_s=args.probe) if args.probe > 0 else None
+    probe_f = None
+    if prober and args.probe_log:
+        probe_f = open(args.probe_log, "w")
+        probe_f.write("t,pan,tilt,bx,by,r,dx,dy,dist,peak,aim_x,aim_y\n")
+    last_probe = None
+    t_inject = None
 
     laser.off()
     servo = None if args.no_servo else PCA9685(freq=args.servo_hz)
@@ -189,11 +208,11 @@ def main():
     logf = None
     if args.log:
         logf = open(args.log, "w")
-        logf.write("t,state,bx,by,seen_pan,seen_tilt,kf_pan,kf_tilt,vel_pan,vel_tilt,cmd_pan,cmd_tilt,out_pan,out_tilt\n")
+        logf.write("t,state,bx,by,seen_pan,seen_tilt,kf_pan,kf_tilt,vel_pan,vel_tilt,cmd_pan,cmd_tilt,out_pan,out_tilt,aim_x,aim_y,inj_pan,inj_tilt,inj_vpan,inj_vtilt\n")
     laser_on = False
     laser_since = 0.0
     hold_frames = 0
-    last_learn = last_save = 0.0
+    last_save = 0.0
     dot = None
     sent = (trk.pan, trk.tilt)
     frame_no = 0
@@ -218,18 +237,42 @@ def main():
             aim_px = aimer.aim_at(trk.pan, trk.tilt, (trk.c["cx"], trk.c["cy"]))
             trk.c["aim_x"], trk.c["aim_y"] = aim_px
             blobs, _ = D.candidates(frame, hsv, min_fill=track_fill)
+            inj = (0.0, 0.0, False)
+            if args.inject:
+                if t_inject is None:
+                    t_inject = now
+                fn = INJ.PATTERNS[args.inject]
+                inj = fn(now - t_inject)
+                if inj[2] is None:
+                    print("inject finished", flush=True)
+                    break
+                kx, ky = trk.c["kx"], trk.c["ky"]
+                blobs = [dict(b, x=b["x"] + inj[0] * kx, y=b["y"] - inj[1] * ky) for b in blobs]
+                inj_v = INJ.velocity(fn, now - t_inject)
             pan, tilt, want_laser = trk.step(blobs, dt)
             out = tuple(trk.servo_out())  # what goes to the servos (+ backlash compensation)
 
-            # self-correction: ball still + laser on -> is the dot next to the ball?
+            # aim check: ball still + laser on -> blink the laser to see where the dot lands
             hold_frames = hold_frames + 1 if trk.state == "TRACK" and all(trk.hold) else 0
-            dot = None
-            if (laser_on and trk.last and hold_frames >= LEARN_HOLD_FRAMES
-                    and now - laser_since >= LEARN_LASER_S):
-                dot = A.find_dot_live(frame, trk.last, aim_px)
-                if dot and now - last_learn >= LEARN_EVERY_S:
-                    aimer.learn(pan, tilt, (dot[0] - trk.last["x"], dot[1] - trk.last["y"]))
-                    last_learn = now
+            if dot and (not last_probe or now - last_probe["t"] > 1.0):
+                dot = None  # show a measured dot for one second
+            if prober:
+                calm = hold_frames >= CALM_HOLD_FRAMES and trk.last is not None
+                laser_ok = laser_on and now - laser_since >= LASER_ON_S
+                res = prober.step(frame, now, calm, laser_ok, trk.last, (pan, tilt))
+                if res:
+                    last_probe = res
+                    dot = (res["bx"] + res["dx"], res["by"] + res["dy"])
+                    if probe_f:
+                        probe_f.write(",".join(str(res[k]) for k in
+                                               ("t", "pan", "tilt", "bx", "by", "r", "dx", "dy", "dist", "peak"))
+                                      + f",{aim_px[0]:.2f},{aim_px[1]:.2f}\n")
+                        probe_f.flush()
+                    if args.aim_learn:
+                        # move the aim point to where the dot really is (dot - aim), not by
+                        # dot - ball: the ball may sit a pixel or two off the aim (hold slack)
+                        # and that must not leak into the aim point
+                        aimer.learn(pan, tilt, (res["bx"] + res["dx"] - aim_px[0], res["by"] + res["dy"] - aim_px[1]))
             if aimer.changed and now - last_save > 5.0:
                 aimer.save()
                 last_save = now
@@ -242,13 +285,18 @@ def main():
                     round(trk.seen[0], 2), round(trk.seen[1], 2),
                     "" if not kf[0].ready else round(kf[0].pos, 2), "" if not kf[1].ready else round(kf[1].pos, 2),
                     "" if not kf[0].ready else round(kf[0].vel, 1), "" if not kf[1].ready else round(kf[1].vel, 1),
-                    round(pan, 2), round(tilt, 2), round(out[0], 2), round(out[1], 2))) + "\n")
+                    round(pan, 2), round(tilt, 2), round(out[0], 2), round(out[1], 2),
+                    round(aim_px[0], 2), round(aim_px[1], 2),
+                    round(inj[0], 2), round(inj[1], 2),
+                    round(inj_v[0], 1) if args.inject else 0, round(inj_v[1], 1) if args.inject else 0)) + "\n")
 
             if servo and out != sent:
                 servo.set_us(PAN, out[0])
                 servo.set_us(TILT, out[1])
                 sent = out
             want_laser = want_laser and not args.no_laser
+            if prober and want_laser and prober.laser_override() is not None:
+                want_laser = prober.laser_override()  # measurement blink
             if want_laser != laser_on:
                 (laser.on if want_laser else laser.off)()
                 laser_on = want_laser
@@ -269,7 +317,9 @@ def main():
                       "hold": trk.hold, "suspect_s": round(trk.suspect, 2),
                       "aim": [round(aim_px[0], 1), round(aim_px[1], 1)],
                       "dot": None if not dot else [round(dot[0], 1), round(dot[1], 1)],
-                      "learned": aimer.n_learn, "manual": aimer.manual}
+                      "learned": aimer.n_learn, "manual": aimer.manual,
+                      "probe": None if not last_probe else {
+                          "n": len(prober.results), "dx": last_probe["dx"], "dy": last_probe["dy"]}}
                 with view_lock:
                     view["jpeg"] = jpg.tobytes() if ok else view["jpeg"]
                     view["status"] = st
@@ -282,6 +332,8 @@ def main():
     finally:
         if logf:
             logf.close()
+        if probe_f:
+            probe_f.close()
         laser.off()
         if aimer.changed:
             aimer.save()

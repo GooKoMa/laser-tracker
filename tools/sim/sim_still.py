@@ -6,14 +6,14 @@ import random
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
-from tracker.control import Tracker  # noqa: E402
+from tracker.control import Tracker, LEGACY  # noqa: E402
 
 STEP = 20000 / 4096  # PCA9685 resolution in µs
 
 
 def run(name, dead, T=8.0, ball=(1262.0, 1351.0), cfg=None, move=None):
     random.seed(1)
-    trk = Tracker(cfg)
+    trk = Tracker({**LEGACY, **(cfg or {})})
     dt = 1 / 30
     act = [1500.0, 1500.0]   # where the servo really points
     hist = [(1500.0, 1500.0)] * 3

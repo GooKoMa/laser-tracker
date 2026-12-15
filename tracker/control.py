@@ -30,7 +30,7 @@ COAST : ball hidden for a moment. Keep following the Kalman prediction,
 import math
 from collections import deque
 
-from .kalman import Kalman1D
+from .kalman import Kalman1D, KalmanCA
 from .search import Searcher
 
 DEFAULTS = {
@@ -67,9 +67,32 @@ DEFAULTS = {
     "maneuver_pos_std": 60.0,        # bounce: how much to loosen the position estimate (µs)
     "maneuver_vel_std": 800.0,       # bounce: how much to loosen the speed estimate (µs/s)
     "accel_std": 1500.0, "meas_std": 3.0,  # accel: ball may turn sharply (sim-tuned)
+    # "cv" = straight-line prediction, "ca" = also learns the turn (curves). On the
+    # real arena (2026-12-15, ball rolled in circles): cv 22% -> ca 51% of frames on
+    # the ball. jerk_std 40000 made the pan axis shake around a still ball -> keep 20000.
+    # "hybrid" = cv for position/speed + only the SIDEWAYS part of a ca filter's
+    # acceleration (turning). Pure "ca" also learned braking: a ball that stopped
+    # dead made the aim swing back and forth (virtual stop test: 26 -> 1 swings at
+    # rest), while circles need the turn (virtual circles 500-800us/s: cv 17%, ca 66%).
+    "kf_model": "hybrid",
+    "jerk_std": 20000.0, "acc_tau": 0.5,  # ca/hybrid: how fast the turn may change, how long it lasts
+    "turn_speed": (150.0, 350.0),    # hybrid: use the turn from 0 at this speed (us/s) to full at this
+    # speed estimate: calm (accel_std) when the ball is slow or still, quick
+    # (accel_std_moving) once it is clearly moving -- same speed band as turn_speed.
+    # Hardware, virtual balls: 6000 always = circles 79% but a stopped ball made the
+    # aim wobble; 1500 always = calm but circles lag.
+    "accel_std_moving": 6000.0,
     "i_limit": 40.0,                 # anti-windup (µs·s)
     "servo_tau": 0.05,               # s; servo first-order response time
     "cam_delay_frames": 1,           # frames between a command and the frame that shows it
+    # measured model (tools/sysid.py) per axis [pan, tilt]; when set, replaces the
+    # two lines above: a command sent at t shows in the frame read at t + seen_delay,
+    # then follows with time constant seen_tau
+    # Measured: pan 55 ms dead / 5 ms, tilt 35 ms / 25 ms (backlash ±5 / ±11 µs).
+    # Delay +10 ms margin: a model FASTER than the real servo makes it oscillate;
+    # the old guess (cam_delay_frames 1 + servo_tau 0.05 ≈ 117 ms) made the laser trail.
+    "seen_delay": [0.065, 0.045], "seen_tau": [0.005, 0.025],
+    "proc_s": 0.012,                 # frame read -> command sent (processing)
     "drive": True,                   # False = watch only (--no-servo): aim stays put
     # Backlash compensation (tools/deadzone.py, 100 Hz): the real servo trails the
     # command by this much in each direction, and stands still while a reversal
@@ -80,6 +103,10 @@ DEFAULTS = {
     "tilt_lag_up": 5.0, "tilt_lag_down": 13.0,
     "comp_switch": 1.5,              # µs the wanted position must come back before we call it a reversal
 }
+
+
+# the servo model the older simulations (tools/sim/sim_*.py except sim_real) were built on
+LEGACY = {"seen_delay": None, "kf_model": "cv", "accel_std_moving": 0}
 
 
 class PID:
@@ -110,7 +137,15 @@ class Tracker:
         self.seen = [self.pan, self.tilt]
         self.cmd_hist = deque([(self.pan, self.tilt)] * (int(c["cam_delay_frames"]) + 1),
                               maxlen=int(c["cam_delay_frames"]) + 1)
-        self.kf = [Kalman1D(c["accel_std"], c["meas_std"]) for _ in range(2)]
+        self.t = 0.0
+        self.cmd_times = deque([(-1.0, self.pan, self.tilt)], maxlen=60)  # (time sent, pan, tilt)
+        if c["kf_model"] == "ca":
+            self.kf = [KalmanCA(c["jerk_std"], c["meas_std"], c["acc_tau"]) for _ in range(2)]
+        else:
+            self.kf = [Kalman1D(c["accel_std"], c["meas_std"]) for _ in range(2)]
+        # hybrid: a second filter per axis only to measure how the path bends
+        self.kfa = ([KalmanCA(c["jerk_std"], c["meas_std"], c["acc_tau"]) for _ in range(2)]
+                    if c["kf_model"] == "hybrid" else [])
         self.pid = [PID(c["kp"], c["ki"], c["kd"], c["i_limit"]) for _ in range(2)]
         # search grid = 80% of what one frame covers, so neighbouring looks overlap
         scfg = {"view_pan": 0.8 * 2 * c["cx"] / c["kx"], "view_tilt": 0.8 * 2 * c["cy"] / c["ky"]}
@@ -176,11 +211,36 @@ class Tracker:
         Returns (pan_us, tilt_us, laser_on)."""
         c = self.c
         # where was the camera pointing for this frame?
-        a = dt / (c["servo_tau"] + dt)
-        old = self.cmd_hist[0]
-        for i in range(2):
-            self.seen[i] += a * (old[i] - self.seen[i])
-        for kf in self.kf:
+        self.t += dt
+        if c["seen_delay"] is not None:
+            # integrate the servo model over the last frame in 2 ms steps: each
+            # moment follows the command that was sent seen_delay earlier
+            n = max(1, int(round(dt / 0.002)))
+            h = dt / n
+            hist = list(self.cmd_times)
+            for i in range(2):
+                tau = c["seen_tau"][i]
+                a = 1.0 - math.exp(-h / tau) if tau > 0 else 1.0
+                j, y = 0, self.seen[i]
+                for k in range(n):
+                    tq = self.t - dt + (k + 1) * h - c["seen_delay"][i]
+                    while j + 1 < len(hist) and hist[j + 1][0] <= tq:
+                        j += 1
+                    y += a * (hist[j][1 + i] - y)
+                self.seen[i] = y
+        else:
+            a = dt / (c["servo_tau"] + dt)
+            old = self.cmd_hist[0]
+            for i in range(2):
+                self.seen[i] += a * (old[i] - self.seen[i])
+        if c["accel_std_moving"] and self.kf[0].ready and isinstance(self.kf[0], Kalman1D):
+            lo, hi = c["turn_speed"]
+            sp = math.hypot(self.kf[0].vel, self.kf[1].vel)
+            w = min(1.0, max(0.0, (sp - lo) / (hi - lo)))
+            a = c["accel_std"] + w * (c["accel_std_moving"] - c["accel_std"])
+            for kf in self.kf:
+                kf.accel_var = a * a
+        for kf in self.kf + self.kfa:
             kf.predict(dt)
 
         self.maneuver = False
@@ -190,18 +250,18 @@ class Tracker:
             wx, wy = self.to_world(chosen["x"], chosen["y"])
             if self.state == "SEARCH":
                 self.suspect = 0.0
-                for kf, z in zip(self.kf, (wx, wy)):
+                for kf, z in zip(self.kf + self.kfa, (wx, wy) * 2):
                     kf.reset(z)
                 for p in self.pid:
                     p.reset()
             else:
                 if self.maneuver:   # bounced / turned sharply: let the filter re-learn the speed
-                    for kf in self.kf:
+                    for kf in self.kf + self.kfa:
                         kf.inflate(c["maneuver_pos_std"], c["maneuver_vel_std"])
                     for pid in self.pid:
                         pid.i = 0.0
-                self.kf[0].update(wx)
-                self.kf[1].update(wy)
+                for kf, z in zip(self.kf + self.kfa, (wx, wy) * 2):
+                    kf.update(z)
             self.state = "TRACK"
             self.missed_s = 0.0
             con = chosen.get("contrast")
@@ -230,6 +290,7 @@ class Tracker:
         else:
             self.pan, self.tilt = self.searcher.step(self.pan, self.tilt, dt)
         self.cmd_hist.append((self.pan, self.tilt))
+        self.cmd_times.append((self.t + c["proc_s"], self.pan, self.tilt))
         return self.pan, self.tilt, self.state in ("TRACK", "COAST")
 
     def _choose(self, blobs):
@@ -306,22 +367,42 @@ class Tracker:
             if self.hold[i]:
                 self.calm_s[i] = 0.0
 
+    def turn(self, t):
+        """hybrid: extra position / speed t seconds ahead because the path bends.
+        Only the acceleration across the motion counts (braking is ignored), and
+        only when the ball is clearly moving (direction known)."""
+        if not self.kfa or not self.kf[0].ready:
+            return (0.0, 0.0), (0.0, 0.0)
+        vx, vy = self.kf[0].vel, self.kf[1].vel
+        sp = math.hypot(vx, vy)
+        lo, hi = self.c["turn_speed"]
+        w = min(1.0, max(0.0, (sp - lo) / (hi - lo)))
+        if w <= 0:
+            return (0.0, 0.0), (0.0, 0.0)
+        ux, uy = vx / sp, vy / sp
+        ax, ay = self.kfa[0].acc, self.kfa[1].acc
+        along = ax * ux + ay * uy
+        px, py = (ax - along * ux) * w, (ay - along * uy) * w   # sideways part
+        dv, dp = self.kfa[0]._fade(t)
+        return (px * dp, py * dp), (px * dv, py * dv)
+
     def _drive(self, dt, chosen=None):
         c = self.c
         self._update_hold(chosen, dt)
         shift = self.aim_offset()[:2]
         out = []
+        turn_p, turn_v = self.turn(c["lead_s"])
         for axis, (kf, pid) in enumerate(zip(self.kf, self.pid)):
             cur = self.pan if axis == 0 else self.tilt
             if self.hold[axis]:
                 pid.prev = None  # no derivative kick when we start moving again
                 out.append(cur)
                 continue
-            target = kf.ahead(c["lead_s"]) - shift[axis]
+            target = kf.ahead(c["lead_s"]) + turn_p[axis] - shift[axis]
             e = target - cur
             if abs(e) < c["deadband"]:
                 e = 0.0
-            rate = pid.step(e, dt) + c["ff"] * kf.vel
+            rate = pid.step(e, dt) + c["ff"] * (kf.vel_ahead(c["lead_s"]) + turn_v[axis])
             rate = max(-c["max_rate"], min(c["max_rate"], rate))
             out.append(cur + rate * dt)
         self.pan = max(c["pan_min"], min(c["pan_max"], out[0]))

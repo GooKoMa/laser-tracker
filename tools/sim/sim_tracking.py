@@ -1,9 +1,9 @@
 import sys, math, random
 sys.path.insert(0, __import__('os').path.join(__import__('os').path.dirname(__file__), '..', '..'))
-from tracker.control import Tracker
+from tracker.control import Tracker, LEGACY
 random.seed(1)
 def run(name, path, T=4.0, occl=None, delay_frames=2, tau=0.07):
-    trk = Tracker(); dt = 1/30
+    trk = Tracker(LEGACY); dt = 1/30
     pan, tilt = 1500.0, 1500.0          # actual servo angles
     cmd_hist = [(1500.0,1500.0)]*(delay_frames+1)
     errs=[]; states={}; t=0.0

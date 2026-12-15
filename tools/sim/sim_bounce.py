@@ -1,6 +1,6 @@
 import sys, math, random
 sys.path.insert(0, __import__('os').path.join(__import__('os').path.dirname(__file__), '..', '..'))
-from tracker.control import Tracker
+from tracker.control import Tracker, LEGACY
 def bounce_path(v, wall=1800, start=1400, y=1450, t_end=4.0):
     # moves right at v, bounces off wall (keeps 80% speed), goes back left
     def f(t):
@@ -11,7 +11,7 @@ def bounce_path(v, wall=1800, start=1400, y=1450, t_end=4.0):
         return x, y
     return f
 def run(name, path, T=4.0):
-    random.seed(3); trk = Tracker(); dt = 1/30; pan = tilt = 1500.0; hist = [(1500.0, 1500.0)] * 3; t = 0
+    random.seed(3); trk = Tracker(LEGACY); dt = 1/30; pan = tilt = 1500.0; hist = [(1500.0, 1500.0)] * 3; t = 0
     errs = []; states = {}; trans = []; prev = None
     while t < T:
         bx, by = path(t); cp, ct = hist[-3]; a = dt / (0.07 + dt); pan += a * (cp - pan); tilt += a * (ct - tilt)

@@ -7,7 +7,7 @@ import random
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
-from tracker.control import Tracker  # noqa: E402
+from tracker.control import Tracker, LEGACY  # noqa: E402
 
 STEP = 10000 / 4096   # PCA9685 at 100 Hz
 # measured with tools/deadzone.py: real position trails the command by this much
@@ -30,7 +30,7 @@ def servo_model(act, want, lag, dt):
 
 def run(path, cfg=None, T=8.0, dead=None, noise=0.6, seed=2):
     random.seed(seed)
-    trk = Tracker(cfg)
+    trk = Tracker({**LEGACY, **(cfg or {})})
     dt = 1 / 30
     x0, y0 = path(0)
     act = [x0, y0]
