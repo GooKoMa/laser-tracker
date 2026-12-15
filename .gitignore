@@ -10,3 +10,6 @@ venv/
 !docs/**/*.png
 .DS_Store
 config/*.tmp
+
+# LLM working notes (kept locally, not published)
+CLAUDE.md

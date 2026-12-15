@@ -230,4 +230,4 @@ cd ~/laser-tracker && nohup python3 -m tracker.track > /tmp/track.log 2>&1 &
 
 ---
 
-자세한 개발 기록(브레드보드 배치, 측정값, 시행착오)은 [CLAUDE.md](CLAUDE.md)에 있다.
+개발 과정에서 LLM에게 어떻게 부탁했는지는 [PROMPTS.md](PROMPTS.md)에 정리했다.
